@@ -1,0 +1,9 @@
+onnx-asr[hub]
+onnxruntime
+sounddevice
+numpy
+keyboard
+pyperclip
+requests
+pystray
+pillow
