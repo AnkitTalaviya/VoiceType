@@ -5,6 +5,8 @@ Run from the project folder:  .venv\\Scripts\\python.exe -m unittest discover te
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -128,6 +130,16 @@ class Audio(unittest.TestCase):
         self.assertEqual(sum(map(len, pieces)), len(audio))
         self.assertTrue(all(len(p) <= 28 * self.SR for p in pieces))
 
+    def test_every_model_gets_long_recordings_in_pieces(self):
+        # In one go, 2 minutes took 3 GB and 2x the time, with 2-3x the word errors.
+        model = v.Transcriber.__new__(v.Transcriber)
+        model.trim = True
+        audio = (np.random.default_rng(2).standard_normal(150 * self.SR) * 0.1).astype(np.float32)
+        pieces = model._pieces(audio)
+        self.assertGreaterEqual(len(pieces), 6)
+        self.assertTrue(all(len(p) <= 28.25 * self.SR for p in pieces))
+        self.assertEqual(model._pieces(np.zeros(self.SR, np.float32)), [])
+
 
 class AutoDetect(unittest.TestCase):
     LANGS = ["en", "de", "hi", "gu"]
@@ -154,6 +166,108 @@ class AutoDetect(unittest.TestCase):
     def test_unsure_models_compared_to_their_usual_level(self):
         results = {"en": ("Majana tiamtiama", -0.81), "de": ("Mascha", -0.6), "gu": ("મજા નથી", -0.30), "hi": ("मजा", -0.5)}
         self.assertEqual(v.auto_choose(results), "gu")
+
+
+class FakeModel:
+    def __init__(self, text, score, fail=False):
+        self.text, self.score, self.fail, self.heard = text, score, fail, []
+
+    def scored(self, audio, lang):
+        if self.fail:
+            raise RuntimeError("model crashed")
+        self.heard.append(len(audio))
+        return self.text, self.score
+
+    def __call__(self, audio, lang):
+        self.heard.append(len(audio))
+        return "rest"
+
+
+def bare_app(**cfg) -> v.App:
+    """An App without the tray, overlay, keyboard hook or speech models."""
+    app = v.App.__new__(v.App)
+    app.cfg = {**v.DEFAULT_CONFIG, **cfg}
+    app.tray, app.recording, app.busy, app.message_until = None, False, False, 0.0
+    app.stt, app.stt_loading, app.stt_guard, app.stt_locks = {}, set(), threading.Lock(), {}
+    app.last_auto_lang = None
+    app.shown = []
+    app.ui = app.shown.append
+    app.overlay = type("Overlay", (), {"hide": "HIDE", "show": lambda *a, **k: None})()
+    return app
+
+
+class AppBehavior(unittest.TestCase):
+    def test_messages_stay_up_after_a_dictation(self):
+        # "Didn't catch that" used to be hidden right away by the "done" state that followed it.
+        app = bare_app()
+        app.flash("Didn't catch that, try again", "info", 2)
+        app.set_state("idle")
+        self.assertNotIn("HIDE", app.shown)
+        app.message_until = 0.0
+        app.set_state("idle")
+        self.assertIn("HIDE", app.shown)
+
+    def test_language_key_ignores_modifiers_windows_lost(self):
+        app = bare_app()
+        app.lang_keys, app.down = ["ctrl", "alt", "l"], {"ctrl", "alt"}
+        real = v.user32
+        try:
+            v.user32 = type("U", (), {"GetAsyncKeyState": staticmethod(lambda vk: 0)})()  # keys are up
+            self.assertFalse(app.is_language_hotkey("l"))  # e.g. after Ctrl+Alt+Del
+            self.assertEqual(app.down, set())
+            app.down = {"left ctrl", "alt"}
+            v.user32 = type("U", (), {"GetAsyncKeyState": staticmethod(lambda vk: -0x8000)})()  # held
+            self.assertTrue(app.is_language_hotkey("l"))
+        finally:
+            v.user32 = real
+
+    def test_stepping_through_languages_loads_only_the_last(self):
+        app = bare_app(language="gu")
+        loaded = []
+
+        def load_model(name, label, startup=False):
+            loaded.append(name)
+            app.stt[name] = object()
+
+        app.load_model, app.flash, app.set_state = load_model, lambda *a, **k: None, lambda *a, **k: None
+        app.stt[app.speech_model("gu")] = object()
+        real_save = v.save_config
+        v.save_config = lambda cfg: None
+        try:
+            for lang in (v.AUTO, "en", "de"):  # three quick presses of the language key
+                app.set_language(lang, delay=0.2)
+            deadline = time.monotonic() + 5
+            while (app.stt_loading or not app.speech_ready()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+        finally:
+            v.save_config = real_save
+        self.assertEqual(loaded, [app.speech_model("de")])
+        self.assertEqual(set(app.stt), {app.speech_model("de")})  # Gujarati freed too
+
+    def test_auto_detect_on_long_recording_and_crashed_model(self):
+        app = bare_app(language=v.AUTO)
+        models = {"en": FakeModel("", -99.0, fail=True), "de": FakeModel("Ja, das passt so.", -0.02),
+                  "gu": FakeModel("x", -1.0), "hi": FakeModel("x", -1.0)}
+        app.load_speech = lambda lang, startup=False: models[lang]
+        audio = (np.random.default_rng(3).standard_normal(70 * v.Recorder.SR) * 0.1).astype(np.float32)
+        lang, text = app.detect(audio)
+        self.assertEqual((lang, text), ("de", "Ja, das passt so. rest"))  # the crashed English model was skipped
+        first, rest = models["de"].heard
+        self.assertLessEqual(first, 28 * v.Recorder.SR)  # detection listens to the first piece only
+        self.assertEqual(first + rest, len(audio))
+        self.assertEqual(models["gu"].heard, [])
+
+    def test_auto_detect_goes_on_when_a_model_hears_nothing(self):
+        # Real case: after English, a German sentence came out of the English model as nothing at all,
+        # and auto-detect said "Didn't catch that".
+        app = bare_app(language=v.AUTO)
+        app.last_auto_lang = "en"
+        models = {"en": FakeModel("", -99.0), "de": FakeModel("Ich komme heute etwas später.", -0.03),
+                  "gu": FakeModel("x", -1.0), "hi": FakeModel("x", -1.0)}
+        app.load_speech = lambda lang, startup=False: models[lang]
+        audio = (np.random.default_rng(4).standard_normal(3 * v.Recorder.SR) * 0.1).astype(np.float32)
+        self.assertEqual(app.detect(audio), ("de", "Ich komme heute etwas später."))
+        self.assertEqual(app.detect(np.zeros(v.Recorder.SR, np.float32))[1], "")  # real silence
 
 
 class Keyboard(unittest.TestCase):
@@ -190,6 +304,24 @@ class Config(unittest.TestCase):
             self.assertEqual(v.load_config()["speech_models"]["de"], v.GERMAN_FASTCONFORMER)
         finally:
             v.CONFIG_PATH = old
+
+    def test_mistake_in_config_keeps_a_copy(self):
+        folder = Path(tempfile.mkdtemp())
+        path = folder / "config.json"
+        for broken in ('{"replacements": {"phast": "first"},}', "[1, 2]", '{"config_version": "two"}'):
+            path.write_text(broken, encoding="utf-8")
+            old, v.CONFIG_PATH = v.CONFIG_PATH, path
+            try:
+                cfg = v.load_config()
+                v.save_config(cfg)  # what the next change in the tray does
+            finally:
+                v.CONFIG_PATH = old
+            self.assertEqual(cfg["language"], "en")
+            if broken.startswith(("{\"r", "[")):
+                self.assertEqual((folder / "config.broken.json").read_text(encoding="utf-8"), broken)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["config_version"], 3)
+            self.assertFalse((folder / "config.json.tmp").exists())
+        v.config_problem = None
 
     def test_auto_language_is_kept(self):
         path = Path(tempfile.mkdtemp()) / "config.json"

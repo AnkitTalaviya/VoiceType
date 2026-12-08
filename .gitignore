@@ -8,6 +8,8 @@ models/
 
 # Personal settings and logs (VoiceType creates config.json with defaults on first run)
 config.json
+config.json.tmp
+config.broken.json
 voicetype.log
 voicetype.log.*
 voicetype.console.log

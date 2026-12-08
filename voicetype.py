@@ -145,26 +145,49 @@ DEFAULT_CONFIG = {
 }
 
 
+config_problem: str | None = None  # shown once VoiceType is ready
+_config_lock = threading.Lock()
+
+
+def _config_version(user: dict) -> int:
+    try:
+        return int(user.get("config_version") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
 def load_config() -> dict:
+    global config_problem
     cfg = dict(DEFAULT_CONFIG)
     user: dict = {}
     readable = True
     if CONFIG_PATH.exists():
         try:
             user = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if not isinstance(user, dict):
+                raise ValueError("the settings must be between { and }")
         except Exception as e:  # keep running on a typo in config.json
-            readable = False
-            log.error("Could not read config.json (%s); using defaults for this run", e)
+            readable, user = False, {}
+            # The next change in the tray saves config.json, so keep a copy of the user's file first.
+            backup = CONFIG_PATH.with_name("config.broken.json")
+            try:
+                shutil.copyfile(CONFIG_PATH, backup)
+            except OSError:
+                pass
+            config_problem = f"config.json has a mistake, so default settings are used. Your file is saved as {backup.name}"
+            log.error("Could not read config.json (%s); using defaults. A copy of it is in %s", e, backup.name)
     outdated = readable and (not CONFIG_PATH.exists() or bool(set(DEFAULT_CONFIG) - set(user)) or "speech_model" in user)
     legacy = user.pop("speech_model", None)  # older versions had one speech model, for English
-    if user and int(user.get("config_version") or 1) < 2:
+    if not isinstance(user.get("speech_models", {}), dict):
+        user.pop("speech_models")
+    if user and _config_version(user) < 2:
         # Version 1 used Whisper for Hindi and Gujarati; IndicConformer is far better at both.
         for code in ("hi", "gu"):
             if (user.get("speech_models") or {}).get(code) == WHISPER_TURBO:
                 user["speech_models"][code] = LANGUAGES[code].speech_model
         user["config_version"] = 2
         outdated = readable
-    if user and int(user.get("config_version") or 1) < 3:
+    if user and _config_version(user) < 3:
         # Version 2 used Parakeet v3 for German; the German-only FastConformer gets far fewer words wrong.
         if (user.get("speech_models") or {}).get("de") == PARAKEET_V3:
             user["speech_models"]["de"] = LANGUAGES["de"].speech_model
@@ -194,7 +217,16 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    """Write config.json in one step (a new file swapped in), so it's never left half-written."""
+    with _config_lock:
+        data = json.dumps(cfg, indent=2, ensure_ascii=False)
+        tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+        tmp.write_text(data, encoding="utf-8")
+        try:
+            os.replace(tmp, CONFIG_PATH)
+        except OSError:  # e.g. another program has config.json locked
+            tmp.unlink(missing_ok=True)
+            CONFIG_PATH.write_text(data, encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- sounds
@@ -238,32 +270,63 @@ class Recorder:
 
     def start(self) -> None:
         try:
+            self._open()
+        except Exception as e:
+            # The mic may have been unplugged or swapped since VoiceType started; the sound library only
+            # looks for devices when it starts, so make it look again.
+            log.info("Microphone didn't open (%s); looking for microphones again", e)
+            try:
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+            self._open()
+
+    def _open(self) -> None:
+        try:
             sd.check_input_settings(device=self.device, samplerate=self.SR, channels=1, dtype="float32")
             self.sr = self.SR
         except Exception:
             self.sr = int(sd.query_devices(self.device, kind="input")["default_samplerate"])
-        self.chunks = []
-        self.level = 0.0
-        self.stream = sd.InputStream(
-            device=self.device, samplerate=self.sr, channels=1, dtype="float32", callback=self._callback
-        )
-        self.stream.start()
+        chunks: list[np.ndarray] = []  # this recording's own list, so a stream that won't stop can't add to the next
 
-    def _callback(self, indata, frames, time_info, status) -> None:
-        mono = indata[:, 0].copy()
-        self.chunks.append(mono)
-        self.level = float(np.sqrt(np.mean(mono * mono)))
+        def callback(indata, frames, time_info, status) -> None:
+            mono = indata[:, 0].copy()
+            chunks.append(mono)
+            self.level = float(np.sqrt(np.mean(mono * mono)))
+
+        self.chunks = chunks
+        self.level = 0.0
+        stream = sd.InputStream(device=self.device, samplerate=self.sr, channels=1, dtype="float32", callback=callback)
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        self.stream = stream
 
     def stop(self) -> np.ndarray:
         stream, self.stream = self.stream, None
-        if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                log.exception("Error closing mic stream")
-        self.level = 0.0
         chunks, self.chunks = self.chunks, []
+        if stream is not None:
+            # On another thread, with a time limit: some mic drivers hang in stop() (this webcam's does when
+            # stop() runs on the thread that started it), and VoiceType must never wait forever on one.
+            done = threading.Event()
+
+            def close() -> None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    log.exception("Error closing mic stream")
+                finally:
+                    done.set()
+
+            threading.Thread(target=close, daemon=True).start()
+            if not done.wait(3):
+                log.warning("The microphone didn't stop within 3 s; going on without it")
+        self.level = 0.0
+        chunks = list(chunks)
         if not chunks:
             return np.zeros(0, np.float32)
         audio = np.concatenate(chunks)
@@ -316,9 +379,14 @@ def trim_silence(audio: np.ndarray, lead: float = 0.1, tail: float = 0.2) -> np.
     return audio[max(0, loud[0] * hop - int(lead * sr)) : (loud[-1] + 1) * hop + int(tail * sr)]
 
 
+def is_silent(audio: np.ndarray) -> bool:
+    return audio.size == 0 or float(np.max(np.abs(audio))) < 0.004
+
+
 def split_long_audio(audio: np.ndarray, max_s: float = 28.0, min_s: float = 12.0) -> list[np.ndarray]:
-    """Whisper hears at most 30 s at a time, so cut long recordings at the quietest moment
-    between min_s and max_s seconds."""
+    """Cut long recordings at the quietest moment between min_s and max_s seconds. Whisper hears at most
+    30 s at a time, and the other models get worse and need far more memory on longer audio: in tests a
+    2-minute recording in one go took 3 GB and twice the time, with 2-3x the word errors."""
     sr, win = Recorder.SR, Recorder.SR // 10
     pieces = []
     while len(audio) > max_s * sr:
@@ -353,6 +421,9 @@ class Transcriber:
         opts = rt.SessionOptions()
         opts.intra_op_num_threads = int(cfg["stt_threads"])
         opts.log_severity_level = 3
+        # Give memory back after each recording. With onnxruntime's memory arena, each model keeps the most
+        # it ever needed (100-400 MB more) until VoiceType quits; without it, speech-to-text is 1-5% slower.
+        opts.enable_cpu_mem_arena = False
         self.model = onnx_asr.load_model(name, path, quantization=quant, sess_options=opts)
         self._recognize(np.zeros(Recorder.SR, np.float32), "en")  # warm-up
 
@@ -361,32 +432,34 @@ class Transcriber:
         text = str(self.model.recognize(audio, sample_rate=Recorder.SR, **kwargs)).strip()
         return drop_repeats(text) if self.whisper else text
 
-    def _prepare(self, audio: np.ndarray) -> np.ndarray | None:
-        if audio.size == 0 or float(np.max(np.abs(audio))) < 0.004:
-            return None  # silence
+    def _pieces(self, audio: np.ndarray) -> list[np.ndarray]:
+        """The recording ready for the model: quiet start and end trimmed, cut at pauses into pieces of at
+        most 28 s, each followed by a little silence. Empty if it's all silence."""
+        if is_silent(audio):
+            return []
         if self.trim:
             audio = trim_silence(audio)
-        return np.concatenate([audio, np.zeros(Recorder.SR // 4, np.float32)]).astype(np.float32)
+        pad = np.zeros(Recorder.SR // 4, np.float32)
+        return [np.concatenate([p, pad]).astype(np.float32) for p in split_long_audio(audio)]
 
     def __call__(self, audio: np.ndarray, lang: str = "en") -> str:
-        audio = self._prepare(audio)
-        if audio is None:
-            return ""
-        pieces = split_long_audio(audio) if self.whisper else [audio]
-        return " ".join(t for t in (self._recognize(p, lang) for p in pieces) if t)
+        return " ".join(t for t in (self._recognize(p, lang) for p in self._pieces(audio)) if t)
 
     def scored(self, audio: np.ndarray, lang: str = "en") -> tuple[str, float]:
         """The transcript, and how sure the model is of it: the mean log-probability of its tokens
         (0 = certain; around -0.1 for speech in the model's language, -0.3 or lower for other languages)."""
-        prepared = self._prepare(audio)
-        if prepared is None:
+        pieces = self._pieces(audio)
+        if not pieces:
             return "", -99.0
         if self.whisper:
             return self(audio, lang), -1.0  # no scores from Whisper; never preferred
         kwargs = {"language": lang} if self.takes_language else {}
-        result = self.model.with_timestamps().recognize(prepared, sample_rate=Recorder.SR, **kwargs)
-        logprobs = result.logprobs or []
-        return result.text.strip(), float(np.mean(logprobs)) if logprobs else -99.0
+        texts, logprobs = [], []
+        for piece in pieces:
+            result = self.model.with_timestamps().recognize(piece, sample_rate=Recorder.SR, **kwargs)
+            texts.append(result.text.strip())
+            logprobs += list(result.logprobs or [])
+        return " ".join(t for t in texts if t), float(np.mean(logprobs)) if logprobs else -99.0
 
 
 # --------------------------------------------------------------------------- language auto-detect
@@ -821,8 +894,6 @@ class Cleaner:
         return out
 
     def _chat(self, text: str, lang: str, mixed: bool) -> str:
-        # Indian scripts take more tokens per character than English or German.
-        per_char = 1 if lang in ("en", "de") else 3
         r = requests.post(
             f"{self.url}/api/chat",
             json={
@@ -830,7 +901,10 @@ class Cleaner:
                 "messages": self.messages(text, lang, mixed),
                 "stream": False,
                 "keep_alive": self.keep_alive,
-                "options": {**self.OPTIONS, "num_predict": 64 + per_char * len(text)},
+                # gemma3 needs 0.22 (English) to 0.34 (Gujarati) tokens per character, so this leaves room
+                # without letting a model that loops run on for a minute. Five minutes of speech still fit
+                # in num_ctx: about 600 tokens of instructions plus 1,400 in and 1,400 out.
+                "options": {**self.OPTIONS, "num_predict": 64 + len(text) // 2},
             },
             timeout=90,
         )
@@ -1486,6 +1560,7 @@ MODIFIER_GROUPS = {
     "shift": {"shift", "left shift", "right shift"},
     "windows": {"windows", "left windows", "right windows"},
 }
+MODIFIER_VKS = {"ctrl": (0x11,), "alt": (0x12,), "shift": (0x10,), "windows": (0x5B, 0x5C)}
 
 
 def key_vk(name: str) -> int | None:
@@ -1709,6 +1784,7 @@ class App:
         self.buf_hwnd = None
         self.buf_valid = False
         self.note: str | None = None
+        self.message_until = 0.0  # a message on the pill stays up until then
 
     # ---- plumbing
     def ui(self, fn) -> None:
@@ -1738,8 +1814,11 @@ class App:
         if not self.cfg["show_overlay"]:
             return
         if state == "idle":
-            self.ui(self.overlay.hide)
-        elif state == "listening":
+            if time.monotonic() >= self.message_until:  # a message ("Didn't catch that") hides itself
+                self.ui(self.overlay.hide)
+            return
+        self.message_until = 0.0
+        if state == "listening":
             self.ui(lambda: self.overlay.show("listening", text, animate="level"))
         else:
             self.ui(lambda: self.overlay.show(state, text, animate="wave"))
@@ -1751,6 +1830,7 @@ class App:
             log.warning(text)
         if self.tray:
             self.tray.icon = tray_image("idle" if self.speech_ready() else "loading")
+        self.message_until = time.monotonic() + secs
         self.ui(lambda: self.overlay.show(kind, text, duration=secs))
 
     def hotkey_label(self) -> str:
@@ -1832,8 +1912,9 @@ class App:
             gc.collect()
             log.info("Freed %d speech model(s) no longer needed", len(unused))
 
-    def preload(self, lang: str, startup: bool = False) -> None:
-        """Load the speech model(s) for `lang` in the background, then say it's ready."""
+    def preload(self, lang: str, startup: bool = False, delay: float = 0.0) -> None:
+        """Load the speech model(s) for `lang` in the background, then say it's ready. With `delay`, wait
+        first, and load nothing if you've switched on to another language by then."""
         with self.stt_guard:
             todo = {m: label for m, label in self.models_for(lang).items() if m not in self.stt and m not in self.stt_loading}
             if not todo:
@@ -1841,9 +1922,12 @@ class App:
             self.stt_loading.update(todo)
 
         def run():
+            time.sleep(delay)
             label = self.lang_name(lang)
             try:
                 for name, label in todo.items():
+                    if lang != self.lang:
+                        break  # stepping through languages with the language key: only load where you stop
                     self.load_model(name, label, startup)
             except Exception:
                 log.exception("Could not load speech model")
@@ -1851,12 +1935,22 @@ class App:
                 return
             finally:
                 self.stt_loading.difference_update(todo)
-            if lang != self.lang or not self.speech_ready(lang):
+            if lang != self.lang:  # you switched on while this was loading
+                self.release_unused()
+                if not self.speech_ready():
+                    self.preload(self.lang)  # its models may have waited for this to finish
+                elif not self.busy:
+                    self.set_state("idle")
+                return
+            if not self.speech_ready(lang):
                 return
             self.release_unused()
             if not self.busy:
                 self.set_state("idle")
-            if startup:
+            if startup and config_problem:
+                log.info("Ready. %s", self.ready_hint())
+                self.flash(config_problem, "error", 10)
+            elif startup:
                 log.info("Ready. %s", self.ready_hint())
                 self.flash(f"VoiceType ready · {self.ready_hint()}", "info", 3)
             else:
@@ -1864,7 +1958,7 @@ class App:
 
         threading.Thread(target=run, daemon=True).start()
 
-    def set_language(self, lang: str) -> None:
+    def set_language(self, lang: str, delay: float = 0.0) -> None:
         if lang not in LANGUAGES and lang != AUTO:
             return
         self.cfg["language"] = lang
@@ -1873,35 +1967,44 @@ class App:
         if self.tray:
             self.tray.title = f"VoiceType · {self.lang_name(lang)}"
             self.tray.update_menu()
+        hello = "Auto-detect: just speak" if lang == AUTO else f"Speaking {self.lang_name(lang)}"
         if self.speech_ready(lang):
-            self.flash("Auto-detect: just speak" if lang == AUTO else f"Speaking {self.lang_name(lang)}", "info", 1.5)
+            self.flash(hello, "info", 1.5)
             self.release_unused()
             return
         if any(m in self.stt_loading for m in self.models_for(lang)):
             self.flash(f"{self.lang_name(lang)} · speech model still loading…", "loading", 3)
-        self.preload(lang)
+        else:
+            self.flash(hello, "info", 1.5)
+        self.preload(lang, delay=delay)
 
     def cycle_language(self) -> None:
         langs = self.cfg["cycle_languages"]
         order = ([AUTO] if len(langs) > 1 else []) + langs
         i = order.index(self.lang) if self.lang in order else -1
-        self.set_language(order[(i + 1) % len(order)])
+        # Wait a moment before loading anything: you may be stepping past this one (Auto alone needs four models).
+        self.set_language(order[(i + 1) % len(order)], delay=0.8)
 
     def detect(self, audio: np.ndarray) -> tuple[str, str]:
         """Auto-detect. Models run one at a time (each already uses every CPU core), starting with the
-        language you used last, and stop as soon as one is sure: usually only one runs. Returns
-        (language, transcript)."""
+        language you used last, and stop as soon as one is sure: usually only one runs. On a long
+        recording they listen to the first piece (up to 28 s) only, and the chosen model does the rest.
+        Returns (language, transcript)."""
         order = detection_order(self.last_auto_lang, self.cfg["cycle_languages"])
+        if is_silent(audio):
+            return order[0], ""
+        head = split_long_audio(audio)[0]
         results: dict[str, tuple[str, float]] = {}
         choice = None
         for lang in order:
             try:
-                results[lang] = self.load_speech(lang).scored(audio, lang)
+                results[lang] = self.load_speech(lang).scored(head, lang)
             except Exception:
                 log.exception("Speech model for %s failed", lang)
                 results[lang] = ("", -99.0)
-            if not results[lang][0] and len(results) == 1 and results[lang][1] <= -99:
-                return lang, ""  # silence: no model will hear anything
+                continue  # try the other languages
+            # A model that hears nothing at all doesn't mean nothing was said: the English model writes
+            # nothing for some German sentences. So go on to the next language.
             if auto_accept(lang, results):
                 choice = lang
                 break
@@ -1913,7 +2016,10 @@ class App:
         self.last_auto_lang = choice
         log.info("auto-detect: %s after %d model(s) (%s)", choice, len(results),
                  ", ".join(f"{lang} {score:.2f}" for lang, (_, score) in results.items()))
-        return choice, results[choice][0]
+        text = results[choice][0]
+        if len(head) < len(audio):
+            text = f"{text} {self.load_speech(choice)(audio[len(head):], choice)}".strip()
+        return choice, text
 
     # ---- startup
     def start(self) -> None:
@@ -2142,7 +2248,19 @@ class App:
         keys = self.lang_keys
         if not keys or name != keys[-1]:
             return False
-        return all(self.down & MODIFIER_GROUPS.get(k, {k}) for k in keys[:-1])
+        held = True
+        for key in keys[:-1]:
+            group = MODIFIER_GROUPS.get(key, {key})
+            if not self.down & group:
+                held = False
+                continue
+            # Windows sometimes swallows a key release (Ctrl+Alt+Del, the lock screen, an admin window), so
+            # check the key really is down. Otherwise every "l" typed afterwards would switch the language.
+            vks = MODIFIER_VKS.get(key) or tuple(filter(None, [key_vk(key)]))
+            if vks and not any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in vks):
+                self.down -= group
+                held = False
+        return held
 
     def on_key(self, e: keyboard.KeyboardEvent) -> None:
         name = (e.name or "").lower()
@@ -2268,6 +2386,7 @@ class App:
                     self.set_state("idle")
             finally:
                 self.busy = False
+                self.release_unused()  # a model reloaded for a dictation from before a language switch
 
     def process(self, audio: np.ndarray, raw: bool, lang: str = "en") -> None:
         t0 = time.perf_counter()

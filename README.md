@@ -33,7 +33,7 @@ It lives in the system tray and runs entirely on your PC, free and offline:
 | ગુજરાતી (Gujarati) | IndicConformer (Gujarati) | about 0.3 s |
 
 - **Switch language**: tray → *Speaking language*, or press **Ctrl+Alt+L** to step to the next one (Auto-detect → English → German → Hindi → Gujarati). The pill shows the language while you talk.
-- **Auto-detect**: just speak any of the four languages. VoiceType first tries the language you used last, and stops as soon as that model is sure, so usually only one model runs. Only when it's unsure does it try the others. Hindi and Gujarati are told apart by their grammar words (है, मेरा vs છે, મારો). The pill shows what it detected ("Gujarati · Polishing"). In tests it was right 97.6% of the time, with 1.8 models run per dictation on average. Very short phrases that sound the same in several languages ("OK, thank you") can still land on the wrong one; pick the language yourself if you need certainty.
+- **Auto-detect**: just speak any of the four languages. VoiceType first tries the language you used last, and stops as soon as that model is sure, so usually only one model runs. Only when it's unsure does it try the others. Hindi and Gujarati are told apart by their grammar words (है, मेरा vs છે, મારો). The pill shows what it detected ("Gujarati · Polishing"). In tests (377 recordings with noise, chewing, echo and so on) it was right 98% of the time, also right after you switch language. While you keep speaking the same language it runs 1.8 models per dictation on average; right after a switch, about 2.7. Very short phrases that sound the same in several languages ("OK, thank you") can still land on the wrong one; pick the language yourself if you need certainty.
 - The first time you use a language, its speech model is downloaded (German, Hindi and Gujarati about 0.13 GB each, English about 0.63 GB) and loaded. Later switches take a few seconds at most.
 - **Hindi and Gujarati in Roman letters**: tray → *Speaking language* → *Type Hindi in Roman letters* (or Gujarati). You get chat-style text like "Main kal office aaunga." or "Hu kale office aavish." instead of Devanagari or Gujarati script. This works with or without AI cleanup.
 - **Mixing in English words** works best in Roman-letter mode. The speech model writes English words in Hindi/Gujarati script ("first" → "ફસ્ટ"), and the AI spells them back in English: "First to mare office ma meeting chhe." VoiceType checks that every English word sounds like something you said, so the AI can't sneak in translations (मंदिर stays "mandir", never "temple"). Without AI cleanup, about 100 common English words are still recognized.
@@ -69,7 +69,11 @@ If it typed a wrong word, **hold Right Ctrl again right away** and say the corre
 
 ## Memory and CPU
 
-Only the speech models you need are loaded, and switching languages frees the ones no longer needed. Memory used: German, Hindi or Gujarati alone about 0.2–0.5 GB, English alone about 0.8 GB, Auto-detect (all four) about 1.3 GB. Models run one at a time, since each already uses every CPU core. The AI model stays loaded on the graphics card (`ollama_keep_alive: -1`) so it answers instantly; set it to e.g. `"15m"` to free that memory when idle.
+Only the speech models you need are loaded, and switching languages frees the ones no longer needed. Stepping through languages with Ctrl+Alt+L loads only the one you stop at. Memory used: German, Hindi or Gujarati alone about 0.3 GB, English alone about 0.8 GB, Auto-detect (all four) about 1.3 GB. Memory goes back down after every dictation. Idle, VoiceType uses almost no CPU.
+
+Models run one at a time, since each already uses every CPU core. Long dictations (up to 5 minutes, `max_recording_seconds`) are cut at pauses into pieces of at most 28 seconds, which keeps memory flat and accuracy up. In one piece, a 2-minute recording needed 3 GB, took twice as long, and had 2–3 times the word errors. Auto-detect listens to the first piece only; the chosen language's model does the rest.
+
+The AI model stays loaded on the graphics card (`ollama_keep_alive: -1`) so it answers instantly; set it to e.g. `"15m"` to free that memory when idle.
 
 ## Teach it your words
 
@@ -98,7 +102,7 @@ VoiceType asks Windows to show its icon on the taskbar instead of hiding it behi
 
 ## Settings (`config.json`)
 
-Open it from the tray menu, then choose **Restart** in the tray to apply your changes.
+Open it from the tray menu, then choose **Restart** in the tray to apply your changes. If the file has a mistake in it (a missing comma or quote), VoiceType starts with default settings, says so, and keeps a copy of your file as `config.broken.json`, so you can fix it and copy it back.
 
 | Setting | Default | Notes |
 |---|---|---|
@@ -128,13 +132,13 @@ Open it from the tray menu, then choose **Restart** in the tray to apply your ch
 - **"Still loading the Hindi speech model"**: the first use of Hindi or Gujarati downloads its model (about 0.14 GB). The tray icon turns indigo when it's ready.
 - **Doesn't type into an admin window** (Task Manager, an elevated terminal): Windows blocks normal apps from typing into admin apps. Run VoiceType as administrator if you need that.
 - **"AI not available, typed raw text"**: make sure Ollama is running (it normally starts with Windows) and that `ollama list` shows `gemma3:4b`.
-- **Wrong microphone**: set your default mic in Windows Sound settings, or set `mic_device`.
+- **Wrong microphone**: set your default mic in Windows Sound settings, or set `mic_device`. If the mic is unplugged, VoiceType looks for microphones again on your next dictation. If you switch to another mic while it's running, use tray → Restart.
 - **Ctrl+Alt+L does something else in an app**: set `language_hotkey` to another combination, e.g. `"ctrl+alt+shift+l"`.
 - **"An Application Control policy has blocked this file"**: Windows Smart App Control blocks unsigned add-ons. VoiceType only uses libraries it allows (`onnxruntime` is signed by Microsoft). If you swap in other libraries, they may get blocked.
 
 ## Tests
 
-`.venv\Scripts\python.exe -m unittest discover tests` checks the logic in a second: voice commands, Roman letters, mixed English words, the answer and translation guards, auto-detect decisions, keyboard names and settings. No microphone, models or Ollama needed.
+`.venv\Scripts\python.exe -m unittest discover tests` checks the logic in a second: voice commands, Roman letters, mixed English words, the answer and translation guards, auto-detect decisions (also on long recordings and after a language switch), switching languages, on-screen messages, keyboard names and settings. No microphone, models or Ollama needed.
 
 Speech robustness was measured on 29 clips in the four languages, each under 13 conditions: background noise, people or TV talking, chewing and cutlery, a full mouth, quiet or far away, an overdriven mic, room echo, fast and slow speech, mains hum, and all the eating effects at once. English stays near 0% word errors everywhere; Hindi and Gujarati stay under about 10% except with people talking in the background (about 30%).
 
