@@ -31,7 +31,8 @@ It lives in the system tray and runs entirely on your PC, free and offline:
 | हिन्दी (Hindi) | IndicConformer (Hindi) | about 0.3 s |
 | ગુજરાતી (Gujarati) | IndicConformer (Gujarati) | about 0.3 s |
 
-- **Switch language**: tray → *Speaking language*, or press **Ctrl+Alt+L** to step to the next one. The pill shows the language while you talk.
+- **Switch language**: tray → *Speaking language*, or press **Ctrl+Alt+L** to step to the next one (Auto-detect → English → German → Hindi → Gujarati). The pill shows the language while you talk.
+- **Auto-detect**: just speak any of the four languages. The English/German model listens first; if it isn't sure, the Hindi and Gujarati models try too, and the most confident one wins. The pill shows what it detected ("Gujarati · Polishing"). It costs nothing extra for English and German, and about 0.3–0.5 s extra for Hindi and Gujarati. Very short phrases that sound the same in several languages ("OK, thank you") can land on the wrong one; pick the language yourself if you need certainty. In this mode English uses Parakeet v3.
 - The first time you use a language, its speech model is downloaded (German about 0.65 GB, Hindi and Gujarati about 0.14 GB each) and loaded. Later switches take a few seconds at most.
 - **Hindi and Gujarati in Roman letters**: tray → *Speaking language* → *Type Hindi in Roman letters* (or Gujarati). You get chat-style text like "Main kal office aaunga." or "Hu kale office aavish." instead of Devanagari or Gujarati script. This works with or without AI cleanup.
 - **Mixing in English words** works best in Roman-letter mode. The speech model writes English words in Hindi/Gujarati script ("first" → "ફસ્ટ"), and the AI spells them back in English: "First to mare office ma meeting chhe." VoiceType checks that every English word sounds like something you said, so the AI can't sneak in translations (मंदिर stays "mandir", never "temple"). Without AI cleanup, about 100 common English words are still recognized.
@@ -91,9 +92,9 @@ Open it from the tray menu, then choose **Restart** in the tray to apply your ch
 | `hotkey` | `"right ctrl"` | Any single key: `"f9"`, `"scroll lock"`, `"pause"`, `"insert"`… |
 | `mode` | `"hold"` | `"toggle"` = press once to start, press again to stop |
 | `raw_hotkey` | `""` | A second key that types exactly what you said, with no AI, e.g. `"f9"` or `"scroll lock"` |
-| `language` | `"en"` | Speaking language: `"en"`, `"de"`, `"hi"` or `"gu"` (also set from the tray) |
+| `language` | `"en"` | Speaking language: `"auto"`, `"en"`, `"de"`, `"hi"` or `"gu"` (also set from the tray) |
 | `language_hotkey` | `"ctrl+alt+l"` | Steps to the next language. Any key combination; `""` turns it off |
-| `cycle_languages` | `["en", "de", "hi", "gu"]` | Which languages the language hotkey steps through, in order |
+| `cycle_languages` | `["en", "de", "hi", "gu"]` | Which languages the language hotkey steps through, in order, and which ones Auto-detect chooses from |
 | `roman_script` | `{"hi": false, "gu": false}` | Type Hindi / Gujarati in Roman letters (also set from the tray) |
 | `ai_cleanup` | `true` | Turn grammar fixing on or off |
 | `style` | `"polish"` | `"polish"`, `"fix"`, or your own instruction |

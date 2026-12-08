@@ -171,7 +171,8 @@ def load_config() -> dict:
     cfg["raw_hotkey"] = str(cfg["raw_hotkey"] or "").strip().lower()
     cfg["language_hotkey"] = str(cfg["language_hotkey"] or "").strip().lower()
     cfg["mode"] = "toggle" if str(cfg["mode"]).lower() == "toggle" else "hold"
-    cfg["language"] = str(cfg["language"]).lower() if str(cfg["language"]).lower() in LANGUAGES else "en"
+    language = str(cfg["language"]).lower()
+    cfg["language"] = language if language in LANGUAGES or language == "auto" else "en"
     cycle = [str(c).lower() for c in cfg.get("cycle_languages") or []]
     cfg["cycle_languages"] = [c for c in dict.fromkeys(cycle) if c in LANGUAGES] or list(LANGUAGES)
     if outdated:
@@ -345,14 +346,82 @@ class Transcriber:
         text = str(self.model.recognize(audio, sample_rate=Recorder.SR, **kwargs)).strip()
         return drop_repeats(text) if self.whisper else text
 
-    def __call__(self, audio: np.ndarray, lang: str = "en") -> str:
+    def _prepare(self, audio: np.ndarray) -> np.ndarray | None:
         if audio.size == 0 or float(np.max(np.abs(audio))) < 0.004:
-            return ""  # silence
+            return None  # silence
         if self.trim:
             audio = trim_silence(audio)
-        audio = np.concatenate([audio, np.zeros(Recorder.SR // 4, np.float32)]).astype(np.float32)
+        return np.concatenate([audio, np.zeros(Recorder.SR // 4, np.float32)]).astype(np.float32)
+
+    def __call__(self, audio: np.ndarray, lang: str = "en") -> str:
+        audio = self._prepare(audio)
+        if audio is None:
+            return ""
         pieces = split_long_audio(audio) if self.whisper else [audio]
         return " ".join(t for t in (self._recognize(p, lang) for p in pieces) if t)
+
+    def scored(self, audio: np.ndarray) -> tuple[str, float]:
+        """The transcript, and how sure the model is of it: the mean log-probability of its tokens
+        (0 = certain; around -0.1 for speech in the model's language, -0.3 or lower for other languages)."""
+        prepared = self._prepare(audio)
+        if prepared is None:
+            return "", -99.0
+        if self.whisper:
+            return self(audio), -1.0  # no scores from Whisper; never preferred
+        result = self.model.with_timestamps().recognize(prepared, sample_rate=Recorder.SR)
+        logprobs = result.logprobs or []
+        return result.text.strip(), float(np.mean(logprobs)) if logprobs else -99.0
+
+
+# --------------------------------------------------------------------------- language auto-detect
+#
+# Every candidate recognizer transcribes the recording, and the one that is most sure of itself wins.
+# Parakeet (English/German) scores about -0.15 or better on English and German and -0.45 or worse on
+# Hindi and Gujarati, so it wins whenever it is confident; otherwise the Indian-language models compete.
+
+AUTO = "auto"
+EUROPEAN_SURE = -0.25
+_GERMAN_WORDS = set(
+    "der die das den dem und ich nicht ist ein eine einen zu mit auf für wir sie es du auch noch aber dass wie "
+    "was ja nein bitte danke heute morgen bin sind wird kann mal schon oder wenn weil mir mich dich uns sehr gut "
+    "hier jetzt dann habe hast hat komme kommt passt gerne genau doch".split()
+)
+_ENGLISH_WORDS = set(
+    "the and i you is are to a of in that it for we this on with be will can have my me your not do what how "
+    "okay ok thank thanks please yes no so but just today tomorrow".split()
+)
+
+
+def english_or_german(text: str, last: str | None = None) -> str:
+    """"de" or "en" from the words in `text`; a tie keeps `last` (the previous detected language)."""
+    words = re.findall(r"[a-zäöüß']+", text.lower())
+    german = sum(w in _GERMAN_WORDS for w in words) + 2 * bool(re.search(r"[äöüß]", text.lower()))
+    english = sum(w in _ENGLISH_WORDS for w in words)
+    if german == english and last in ("en", "de"):
+        return last
+    return "de" if german > english else "en"
+
+
+def european_model(groups: dict[str, list[str]]) -> str | None:
+    return next((m for m, langs in groups.items() if {"en", "de"} & set(langs)), None)
+
+
+def pick_language(
+    results: dict[str, tuple[str, float]], groups: dict[str, list[str]], last_model: str | None = None,
+    last_lang: str | None = None,
+) -> tuple[str, str]:
+    """`results`: speech model -> (transcript, score); `groups`: speech model -> languages it covers.
+    Returns (language, transcript). A small bonus for the last detected model keeps close calls steady."""
+    european = european_model(groups)
+    if european in results and results[european][1] >= EUROPEAN_SURE:
+        best = european
+    else:
+        best = max(results, key=lambda m: results[m][1] + (0.03 if m == last_model else 0.0))
+    text, langs = results[best][0], groups[best]
+    if len(langs) > 1:
+        guess = english_or_german(text, last_lang)
+        return (guess if guess in langs else langs[0]), text
+    return langs[0], text
 
 
 # --------------------------------------------------------------------------- AI cleanup
@@ -1395,6 +1464,8 @@ class App:
         self.busy = False
         self.rec_raw = False
         self.rec_lang = cfg["language"]
+        self.last_auto_model: str | None = None  # the speech model auto-detect picked last time
+        self.last_auto_lang: str | None = None
         self.rec_t0 = 0.0
         self.held: set[str] = set()
         self.hotkeys = {cfg["hotkey"]: False}
@@ -1470,13 +1541,29 @@ class App:
 
     @staticmethod
     def lang_name(lang: str) -> str:
-        return LANGUAGES[lang].name
+        return "Auto-detect" if lang == AUTO else LANGUAGES[lang].name
 
     def speech_model(self, lang: str) -> str:
         return self.cfg["speech_models"].get(lang) or LANGUAGES[lang].speech_model
 
+    def auto_groups(self) -> dict[str, list[str]]:
+        """For auto-detect: each speech model to run, and the languages it covers. The German model
+        (Parakeet v3) also understands English, so with both languages it covers both."""
+        langs = self.cfg["cycle_languages"]
+        groups: dict[str, list[str]] = {}
+        for code in langs:
+            model = self.speech_model("de") if code == "en" and "de" in langs else self.speech_model(code)
+            groups.setdefault(model, []).append(code)
+        return groups
+
+    def models_for(self, lang: str) -> dict[str, str]:
+        """The speech models `lang` needs, each with the name to show while it loads."""
+        if lang == AUTO:
+            return {m: "/".join(self.lang_name(c) for c in codes) for m, codes in self.auto_groups().items()}
+        return {self.speech_model(lang): self.lang_name(lang)}
+
     def speech_ready(self, lang: str | None = None) -> bool:
-        return self.speech_model(lang or self.lang) in self.stt
+        return all(m in self.stt for m in self.models_for(lang or self.lang))
 
     def roman(self, lang: str) -> bool:
         return bool(LANGUAGES[lang].roman) and bool(self.cfg["roman_script"].get(lang))
@@ -1491,14 +1578,16 @@ class App:
 
     def load_speech(self, lang: str, startup: bool = False) -> Transcriber:
         """The speech recognizer for `lang`, downloading and loading it the first time."""
-        name = self.speech_model(lang)
+        return self.load_model(self.speech_model(lang), self.lang_name(lang), startup)
+
+    def load_model(self, name: str, label: str, startup: bool = False) -> Transcriber:
         with self.stt_guard:
             if name in self.stt:
                 return self.stt[name]
             lock = self.stt_locks.setdefault(name, threading.Lock())
         with lock:
             if name not in self.stt:
-                what = f"{self.lang_name(lang)} speech model"
+                what = f"{label} speech model"
                 if not speech_model_downloaded(name, self.cfg):
                     log.info("Downloading speech model %s", name)
                     self.flash(f"Downloading the {what} (first time only, this can take a while)…", "loading", 6)
@@ -1510,23 +1599,25 @@ class App:
         return self.stt[name]
 
     def preload(self, lang: str, startup: bool = False) -> None:
-        """Load the speech model for `lang` in the background, then say it's ready."""
-        name = self.speech_model(lang)
+        """Load the speech model(s) for `lang` in the background, then say it's ready."""
         with self.stt_guard:
-            if name in self.stt or name in self.stt_loading:
+            todo = {m: label for m, label in self.models_for(lang).items() if m not in self.stt and m not in self.stt_loading}
+            if not todo:
                 return
-            self.stt_loading.add(name)
+            self.stt_loading.update(todo)
 
         def run():
+            label = self.lang_name(lang)
             try:
-                self.load_speech(lang, startup)
+                for name, label in todo.items():
+                    self.load_model(name, label, startup)
             except Exception:
-                log.exception("Could not load speech model %s", name)
-                self.flash(f"Couldn't load the {self.lang_name(lang)} speech model (see log)", "error", 8)
+                log.exception("Could not load speech model")
+                self.flash(f"Couldn't load the {label} speech model (see log)", "error", 8)
                 return
             finally:
-                self.stt_loading.discard(name)
-            if lang != self.lang:
+                self.stt_loading.difference_update(todo)
+            if lang != self.lang or not self.speech_ready(lang):
                 return
             if not self.busy:
                 self.set_state("idle")
@@ -1539,7 +1630,7 @@ class App:
         threading.Thread(target=run, daemon=True).start()
 
     def set_language(self, lang: str) -> None:
-        if lang not in LANGUAGES:
+        if lang not in LANGUAGES and lang != AUTO:
             return
         self.cfg["language"] = lang
         save_config(self.cfg)
@@ -1548,16 +1639,49 @@ class App:
             self.tray.title = f"VoiceType · {self.lang_name(lang)}"
             self.tray.update_menu()
         if self.speech_ready(lang):
-            self.flash(f"Speaking {self.lang_name(lang)}", "info", 1.5)
-        elif self.speech_model(lang) in self.stt_loading:
+            self.flash("Auto-detect: just speak" if lang == AUTO else f"Speaking {self.lang_name(lang)}", "info", 1.5)
+            return
+        if any(m in self.stt_loading for m in self.models_for(lang)):
             self.flash(f"{self.lang_name(lang)} · speech model still loading…", "loading", 3)
-        else:
-            self.preload(lang)
+        self.preload(lang)
 
     def cycle_language(self) -> None:
         langs = self.cfg["cycle_languages"]
-        i = langs.index(self.lang) if self.lang in langs else -1
-        self.set_language(langs[(i + 1) % len(langs)])
+        order = ([AUTO] if len(langs) > 1 else []) + langs
+        i = order.index(self.lang) if self.lang in order else -1
+        self.set_language(order[(i + 1) % len(order)])
+
+    def detect(self, audio: np.ndarray) -> tuple[str, str]:
+        """Auto-detect: every candidate recognizer transcribes the audio at once; the surest one wins.
+        Returns (language, transcript)."""
+        groups = self.auto_groups()
+        results: dict[str, tuple[str, float]] = {}
+
+        def run(name: str) -> None:
+            try:
+                results[name] = self.load_model(name, "/".join(groups[name])).scored(audio)
+            except Exception:
+                log.exception("Speech model %s failed", name)
+                results[name] = ("", -99.0)
+
+        # English/German first: when that model is sure, the Indian-language models needn't run at all.
+        # One model at a time: each already uses every CPU core, so running them side by side is slower.
+        european = european_model(groups)
+        if european:
+            run(european)
+        if european is None or results[european][1] < EUROPEAN_SURE:
+            for m in groups:
+                if m not in results:
+                    run(m)
+        if not any(text for text, _ in results.values()):
+            return next(iter(groups.values()))[0], ""
+        lang, text = pick_language(results, groups, self.last_auto_model, self.last_auto_lang)
+        self.last_auto_model = next(m for m, codes in groups.items() if lang in codes)
+        self.last_auto_lang = lang
+        log.info(
+            "auto-detect: %s (%s)", lang, ", ".join(f"{'/'.join(groups[m])} {s:.2f}" for m, (_, s) in results.items())
+        )
+        return lang, text
 
     # ---- startup
     def start(self) -> None:
@@ -1646,6 +1770,10 @@ class App:
 
         def language_items():
             items = [
+                pystray.MenuItem("Auto-detect", set_lang(AUTO), checked=lambda i: cfg["language"] == AUTO, radio=True),
+                pystray.Menu.SEPARATOR,
+            ]
+            items += [
                 pystray.MenuItem(lang.label, set_lang(code), checked=lambda i, c=code: cfg["language"] == c, radio=True)
                 for code, lang in LANGUAGES.items()
             ]
@@ -1824,7 +1952,11 @@ class App:
 
     def process(self, audio: np.ndarray, raw: bool, lang: str = "en") -> None:
         t0 = time.perf_counter()
-        text = self.load_speech(lang)(audio, lang)
+        auto = lang == AUTO
+        if auto:
+            lang, text = self.detect(audio)
+        else:
+            text = self.load_speech(lang)(audio, lang)
         t1 = time.perf_counter()
         if not text:
             self.flash("Didn't catch that, try again", "info", 2)
@@ -1842,7 +1974,8 @@ class App:
             if not self.cleaner.ok and time.monotonic() - self.cleaner.last_setup > 60:
                 self.cleaner.setup()  # maybe Ollama was started since; don't retry on every dictation
             if self.cleaner.ok:
-                self.set_state("working", "Fixing grammar" if str(self.cfg["style"]).lower() == "fix" else "Polishing")
+                step = "Fixing grammar" if str(self.cfg["style"]).lower() == "fix" else "Polishing"
+                self.set_state("working", f"{self.lang_name(lang)} · {step}" if auto else step)
                 try:
                     final = self.cleaner.clean(text, lang, self.roman(lang))
                 except Exception as e:
