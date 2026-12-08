@@ -3,7 +3,6 @@ onnxruntime
 sounddevice
 numpy
 keyboard
-pyperclip
 requests
 pystray
 pillow

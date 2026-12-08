@@ -50,7 +50,6 @@ import tkinter.font as tkfont  # noqa: E402
 
 import keyboard  # noqa: E402
 import numpy as np  # noqa: E402
-import pyperclip  # noqa: E402
 import pystray  # noqa: E402
 import requests  # noqa: E402
 import sounddevice as sd  # noqa: E402
@@ -63,6 +62,10 @@ log = logging.getLogger("voicetype")
 WHISPER_TURBO = "onnx-community/whisper-large-v3-turbo"  # all languages, but poor at Gujarati and slow on a CPU
 # AI4Bharat IndicConformer: trained for one Indian language each, small (138 MB int8) and fast.
 INDIC_CONFORMER = "OpenVoiceOS/ai4bharat-indicconformer-{}-onnx"
+# NVIDIA FastConformer trained on German only (132 MB int8). Parakeet v3, used before, decides the
+# language itself and turned short German into English ("Ja, passt." -> "Yeah, past.").
+GERMAN_FASTCONFORMER = "OpenVoiceOS/stt_de_fastconformer_hybrid_large_pc_onnx"
+PARAKEET_V3 = "nemo-parakeet-tdt-0.6b-v3"
 
 
 @dataclass(frozen=True)
@@ -84,7 +87,7 @@ LANGUAGES = {
         "um, uh, like, you know, I mean, so", "at 5, no wait, 6",
     ),
     "de": Language(
-        "German", "Deutsch (German)", "nemo-parakeet-tdt-0.6b-v3",
+        "German", "Deutsch (German)", GERMAN_FASTCONFORMER,
         "äh, ähm, also, halt, sozusagen, quasi", "um 5, nein, um 6",
         script="Write it in German. Never translate it into English. Keep du or Sie exactly as the speaker used it.",
     ),
@@ -136,7 +139,9 @@ DEFAULT_CONFIG = {
     "sounds": True,
     "show_overlay": True,
     "log_text": False,               # write what you said into voicetype.log (off for privacy)
-    "config_version": 2,
+    "max_recording_seconds": 300,    # stop recording after this long, even if the key seems stuck
+    "replacements": {},              # your own fixes: {"what it types": "what it should type"}
+    "config_version": 3,
 }
 
 
@@ -157,7 +162,13 @@ def load_config() -> dict:
         for code in ("hi", "gu"):
             if (user.get("speech_models") or {}).get(code) == WHISPER_TURBO:
                 user["speech_models"][code] = LANGUAGES[code].speech_model
-        user["config_version"] = DEFAULT_CONFIG["config_version"]
+        user["config_version"] = 2
+        outdated = readable
+    if user and int(user.get("config_version") or 1) < 3:
+        # Version 2 used Parakeet v3 for German; the German-only FastConformer gets far fewer words wrong.
+        if (user.get("speech_models") or {}).get("de") == PARAKEET_V3:
+            user["speech_models"]["de"] = LANGUAGES["de"].speech_model
+        user["config_version"] = 3
         outdated = readable
     cfg.update(user)
     models = dict(DEFAULT_CONFIG["speech_models"])
@@ -165,6 +176,8 @@ def load_config() -> dict:
         models["en"] = str(legacy)
     models.update({k: str(v) for k, v in (user.get("speech_models") or {}).items() if k in LANGUAGES and v})
     cfg["speech_models"] = models
+    replacements = cfg.get("replacements") if isinstance(cfg.get("replacements"), dict) else {}
+    cfg["replacements"] = {str(k): str(v) for k, v in replacements.items() if str(k).strip()}
     roman = cfg.get("roman_script") if isinstance(cfg.get("roman_script"), dict) else {}
     cfg["roman_script"] = {c: bool(roman.get(c)) for c in DEFAULT_CONFIG["roman_script"]}
     cfg["hotkey"] = str(cfg["hotkey"] or "right ctrl").strip().lower()
@@ -329,6 +342,9 @@ class Transcriber:
 
         self.name = name
         self.whisper = "whisper" in name.lower()
+        # Whisper and Canary must be told the language (Canary assumes English otherwise); the other
+        # models know only one language, or (Parakeet v3) work it out themselves.
+        self.takes_language = self.whisper or "canary" in name.lower()
         self.trim = "parakeet" not in name.lower()  # Parakeet copes with pauses by itself
         quant = cfg.get("speech_quantization") or None
         path = model_dir(name)
@@ -341,8 +357,7 @@ class Transcriber:
         self._recognize(np.zeros(Recorder.SR, np.float32), "en")  # warm-up
 
     def _recognize(self, audio: np.ndarray, lang: str) -> str:
-        # Whisper is told the language; Parakeet works it out by itself.
-        kwargs = {"language": lang} if self.whisper else {}
+        kwargs = {"language": lang} if self.takes_language else {}
         text = str(self.model.recognize(audio, sample_rate=Recorder.SR, **kwargs)).strip()
         return drop_repeats(text) if self.whisper else text
 
@@ -360,68 +375,106 @@ class Transcriber:
         pieces = split_long_audio(audio) if self.whisper else [audio]
         return " ".join(t for t in (self._recognize(p, lang) for p in pieces) if t)
 
-    def scored(self, audio: np.ndarray) -> tuple[str, float]:
+    def scored(self, audio: np.ndarray, lang: str = "en") -> tuple[str, float]:
         """The transcript, and how sure the model is of it: the mean log-probability of its tokens
         (0 = certain; around -0.1 for speech in the model's language, -0.3 or lower for other languages)."""
         prepared = self._prepare(audio)
         if prepared is None:
             return "", -99.0
         if self.whisper:
-            return self(audio), -1.0  # no scores from Whisper; never preferred
-        result = self.model.with_timestamps().recognize(prepared, sample_rate=Recorder.SR)
+            return self(audio, lang), -1.0  # no scores from Whisper; never preferred
+        kwargs = {"language": lang} if self.takes_language else {}
+        result = self.model.with_timestamps().recognize(prepared, sample_rate=Recorder.SR, **kwargs)
         logprobs = result.logprobs or []
         return result.text.strip(), float(np.mean(logprobs)) if logprobs else -99.0
 
 
 # --------------------------------------------------------------------------- language auto-detect
 #
-# Every candidate recognizer transcribes the recording, and the one that is most sure of itself wins.
-# Parakeet (English/German) scores about -0.15 or better on English and German and -0.45 or worse on
-# Hindi and Gujarati, so it wins whenever it is confident; otherwise the Indian-language models compete.
+# One speech model per language; each can tell how sure it is of a transcript. Auto-detect runs the model of
+# the language you used last first and stops as soon as a model is sure, so usually only one model runs.
+# The thresholds come from tests on 377 recordings (29 sentences x 13 conditions: noise, chewing, echo, ...):
+# 97.6% right, 1.8 models run on average.
 
 AUTO = "auto"
-EUROPEAN_SURE = -0.25
-_GERMAN_WORDS = set(
-    "der die das den dem und ich nicht ist ein eine einen zu mit auf für wir sie es du auch noch aber dass wie "
-    "was ja nein bitte danke heute morgen bin sind wird kann mal schon oder wenn weil mir mich dich uns sehr gut "
-    "hier jetzt dann habe hast hat komme kommt passt gerne genau doch".split()
+AUTO_SURE = {"en": -0.08, "de": -0.09, "hi": -0.10, "gu": -0.10}     # this sure = it's that language
+AUTO_TYPICAL = {"en": -0.01, "de": -0.08, "hi": -0.11, "gu": -0.09}  # usual score on its own language
+AUTO_LOOSE = -0.25  # enough for Hindi/Gujarati when the grammar words leave no doubt
+
+# Hindi and Gujarati are close enough that the Gujarati model writes Hindi speech confidently in Gujarati
+# script. Grammar words give it away: Hindi है / मेरा / रहा against Gujarati છે / મારો / નથી. Counted in
+# Devanagari (Gujarati text is shifted onto it). This took Hindi-vs-Gujarati from 95% to 98% right in tests.
+_HINDI_MARKERS = set(
+    "है हैं हूं हूँ था थी थे मैं मेरा मेरी मेरे तुम तुम्हें तुम्हारा तुम्हारी मुझे मुझसे रहा रही रहे का क्या हम "
+    "यह वह ये कब कहाँ क्यों लेकिन बहुत करता करती करना जाना सकते सकता".split()
 )
-_ENGLISH_WORDS = set(
-    "the and i you is are to a of in that it for we this on with be will can have my me your not do what how "
-    "okay ok thank thanks please yes no so but just today tomorrow".split()
+_GUJARATI_MARKERS = set(
+    "छे छुं छु छो छीए नथी अने पण पछी मारे मारो मारी मारा तमे तमारी तमारो तमारा तमने मने आपणे अमे शुं केम "
+    "हतो हती हता थई थयो थयुं गयो गयुं एटले बधा जवुं करवुं करुं करीश आवीश जईश आजे सारुं नुं नो जे ते".split()
 )
+GRAMMAR_WEIGHT = 0.12
 
 
-def english_or_german(text: str, last: str | None = None) -> str:
-    """"de" or "en" from the words in `text`; a tie keeps `last` (the previous detected language)."""
-    words = re.findall(r"[a-zäöüß']+", text.lower())
-    german = sum(w in _GERMAN_WORDS for w in words) + 2 * bool(re.search(r"[äöüß]", text.lower()))
-    english = sum(w in _ENGLISH_WORDS for w in words)
-    if german == english and last in ("en", "de"):
-        return last
-    return "de" if german > english else "en"
+def grammar_votes(text: str) -> tuple[int, int]:
+    """(Hindi grammar words, Gujarati grammar words) in a Hindi or Gujarati transcript."""
+    text = "".join(chr(ord(ch) - 0x180) if "઀" <= ch <= "૿" else ch for ch in text)
+    words = re.findall(r"[ऀ-ॿ]+", text)
+    return sum(w in _HINDI_MARKERS for w in words), sum(w in _GUJARATI_MARKERS for w in words)
 
 
-def european_model(groups: dict[str, list[str]]) -> str | None:
-    return next((m for m, langs in groups.items() if {"en", "de"} & set(langs)), None)
+def detection_order(last: str | None, langs: list[str]) -> list[str]:
+    """The languages auto-detect tries, in order: the one you used last first (usually the only one
+    needed). For Hindi or Gujarati the Gujarati model goes first, because its transcript tells the two apart."""
+    first = (["gu", "hi"] if last in ("hi", "gu") else [last]) if last in langs else []
+    first = [lang for lang in first if lang in langs]
+    return first + [lang for lang in ("en", "de", "gu", "hi") if lang in langs and lang not in first]
 
 
-def pick_language(
-    results: dict[str, tuple[str, float]], groups: dict[str, list[str]], last_model: str | None = None,
-    last_lang: str | None = None,
-) -> tuple[str, str]:
-    """`results`: speech model -> (transcript, score); `groups`: speech model -> languages it covers.
-    Returns (language, transcript). A small bonus for the last detected model keeps close calls steady."""
-    european = european_model(groups)
-    if european in results and results[european][1] >= EUROPEAN_SURE:
-        best = european
-    else:
-        best = max(results, key=lambda m: results[m][1] + (0.03 if m == last_model else 0.0))
-    text, langs = results[best][0], groups[best]
-    if len(langs) > 1:
-        guess = english_or_german(text, last_lang)
-        return (guess if guess in langs else langs[0]), text
-    return langs[0], text
+def _indian_votes(results: dict[str, tuple[str, float]]) -> tuple[int, int]:
+    hindi, gujarati = grammar_votes(results["gu"][0]) if "gu" in results else (0, 0)
+    if "hi" in results:
+        gujarati += grammar_votes(results["hi"][0])[1]  # the Hindi model's text can show Gujarati words too
+    return hindi, gujarati
+
+
+def auto_accept(lang: str, results: dict[str, tuple[str, float]]) -> bool:
+    """Whether `lang`'s model, just run, is sure enough to stop there. `results`: language -> (text, score)."""
+    text, score = results[lang]
+    if len(re.findall(r"\w", text)) < 2:
+        return False  # e.g. "P." from noise: too little to be sure of anything
+    if lang == "gu":
+        hindi, gujarati = grammar_votes(results["gu"][0])
+        return (score >= AUTO_SURE["gu"] and gujarati > hindi) or (score >= AUTO_LOOSE and gujarati >= 2 and hindi == 0)
+    if lang == "hi" and "gu" in results:
+        hindi, gujarati = _indian_votes(results)
+        return (score >= AUTO_SURE["hi"] and hindi > gujarati) or (score >= AUTO_LOOSE and hindi >= 2 and gujarati == 0)
+    return score >= AUTO_SURE.get(lang, -0.1)
+
+
+def indian_decision(results: dict[str, tuple[str, float]]) -> str | None:
+    """Once both Hindi and Gujarati ran on clearly Indian speech: which of the two it is."""
+    if "hi" not in results or "gu" not in results:
+        return None
+    hindi, gujarati = _indian_votes(results)
+    if max(results["hi"][1], results["gu"][1]) < AUTO_LOOSE or hindi + gujarati == 0:
+        return None
+    margin = (results["hi"][1] - results["gu"][1]) + GRAMMAR_WEIGHT * (hindi - gujarati)
+    return "hi" if margin > 0 else "gu"
+
+
+def auto_choose(results: dict[str, tuple[str, float]]) -> str:
+    """When no model was sure: the one scoring best compared with its usual level."""
+
+    def adjusted(lang: str) -> float:
+        value = results[lang][1] - AUTO_TYPICAL.get(lang, -0.1)
+        if len(re.findall(r"\w", results[lang][0])) < 2:
+            value -= 1.0  # heard (almost) nothing
+        if lang == "hi" and "gu" in results:
+            hindi, gujarati = _indian_votes(results)
+            value += GRAMMAR_WEIGHT * (hindi - gujarati)
+        return value
+
+    return max(results, key=adjusted)
 
 
 # --------------------------------------------------------------------------- AI cleanup
@@ -595,6 +648,32 @@ def tidy_llm_output(out: str, original: str) -> str:
     return out
 
 
+def _plain_words(text: str, lang: str) -> list[str]:
+    if lang in ("hi", "gu"):
+        text = romanize(text, lang)
+    return re.findall(r"[^\W\d_]+", text.lower())
+
+
+def looks_like_answer(out: str, said: str, lang: str = "en") -> bool:
+    """True when the AI answered or obeyed the transcript (wrote the poem, answered the question)
+    instead of rewriting it. A rewrite keeps most of the speaker's words; an answer is mostly new ones."""
+    if out.count("\n") >= 2 and "\n" not in said:
+        return True  # a poem or a list
+    words, heard = _plain_words(out, lang), set(_plain_words(said, lang))
+    if len(words) < 4:
+        return False
+
+    def was_said(w: str) -> bool:
+        if w in heard or any(difflib.SequenceMatcher(None, w, h).ratio() >= 0.75 for h in heard):
+            return True
+        key = _sound_key(w)  # "first" was heard as "phast"
+        return lang in ("hi", "gu") and bool(key) and any(
+            difflib.SequenceMatcher(None, key, _sound_key(h)).ratio() >= 0.75 for h in heard
+        )
+
+    return sum(not was_said(w) for w in words) / len(words) > 0.5
+
+
 class Cleaner:
     """Grammar / wording cleanup with a local model served by Ollama."""
 
@@ -728,6 +807,9 @@ class Cleaner:
     def clean(self, text: str, lang: str = "en", roman: bool = False) -> str:
         mixed = roman and bool(LANGUAGES[lang].mixed)
         out = self._chat(text, lang, mixed)
+        if looks_like_answer(out, text, lang):
+            log.warning("AI answered instead of rewriting; typing what was said")
+            return text
         if mixed:
             # The model may translate a word ("मंदिर" -> "temple") instead of only re-spelling English
             # words it heard ("फस्ट" -> "first"). Then write everything in the native script instead.
@@ -958,6 +1040,22 @@ def romanize(text: str, lang: str) -> str:
     return re.sub(r"(^|[.?!]\s+)([a-z])", lambda m: m[1] + m[2].upper(), text)
 
 
+_INDIC_OR_WORD = r"\wऀ-૿"  # Devanagari and Gujarati vowel signs aren't \w, so add both blocks
+
+
+def apply_replacements(text: str, replacements: dict[str, str]) -> str:
+    """Your own fixes, taught in the tray (Teach a word): whole words, any capitalization, longest
+    first. A capital at the start of a sentence is kept: "Phast" -> "First"."""
+    for wrong, right in sorted(replacements.items(), key=lambda kv: -len(kv[0])):
+        pattern = rf"(?<![{_INDIC_OR_WORD}]){re.escape(wrong)}(?![{_INDIC_OR_WORD}])"
+
+        def sub(m: re.Match, right: str = right) -> str:
+            return right[:1].upper() + right[1:] if m[0][:1].isupper() and right[:1].islower() else right
+
+        text = re.sub(pattern, sub, text, flags=re.I)
+    return text
+
+
 def _sound_key(word: str) -> str:
     """A rough consonant skeleton, so an English word and a Roman-letter spelling of how it sounds
     compare equal: "first" / "phast", "meeting" / "miting", "cancel" / "kensal"."""
@@ -1140,6 +1238,123 @@ HWND_TOPMOST = wintypes.HWND(-1)
 SPI_GETWORKAREA = 0x30
 
 
+class Clipboard:
+    """The Windows clipboard through the Win32 API. Saves and restores everything on it (text, images,
+    copied files), and marks VoiceType's own text so it stays out of clipboard history (Win+V) and
+    cloud clipboard sync."""
+
+    CF_UNICODETEXT = 13
+    # Handles to drawing objects rather than memory; Windows recreates them from the formats that are kept.
+    SKIP = {2, 3, 9, 14, 0x80, 0x81, 0x82, 0x83, 0x8E}
+    MAX_BYTES = 64 * 1024 * 1024
+
+    def __init__(self):
+        self.u32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u, k = self.u32, self.k32
+        u.OpenClipboard.argtypes = [wintypes.HWND]
+        u.EnumClipboardFormats.argtypes = [wintypes.UINT]
+        u.EnumClipboardFormats.restype = wintypes.UINT
+        u.GetClipboardData.argtypes = [wintypes.UINT]
+        u.GetClipboardData.restype = wintypes.HANDLE
+        u.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        u.SetClipboardData.restype = wintypes.HANDLE
+        u.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        u.RegisterClipboardFormatW.restype = wintypes.UINT
+        k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k.GlobalAlloc.restype = wintypes.HGLOBAL
+        k.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        k.GlobalLock.restype = ctypes.c_void_p
+        k.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        k.GlobalSize.argtypes = [wintypes.HGLOBAL]
+        k.GlobalSize.restype = ctypes.c_size_t
+        k.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        self.no_monitor, self.no_history, self.no_cloud = (
+            u.RegisterClipboardFormatW(n)
+            for n in ("ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory",
+                      "CanUploadToCloudClipboard")
+        )
+
+    def _open(self) -> bool:
+        for _ in range(25):  # another app may have it open for a moment
+            if self.u32.OpenClipboard(None):
+                return True
+            time.sleep(0.02)
+        return False
+
+    def _put(self, fmt: int, data: bytes) -> None:
+        h = self.k32.GlobalAlloc(0x0002, max(1, len(data)))  # GMEM_MOVEABLE
+        if not h:
+            return
+        p = self.k32.GlobalLock(h)
+        ctypes.memmove(p, data, len(data))
+        self.k32.GlobalUnlock(h)
+        if not self.u32.SetClipboardData(fmt, h):
+            self.k32.GlobalFree(h)  # on success the clipboard owns the memory
+
+    def save(self) -> list[tuple[int, bytes]] | None:
+        """Everything on the clipboard, or None if it couldn't be opened."""
+        if not self._open():
+            return None
+        try:
+            items, total, fmt = [], 0, 0
+            while fmt := self.u32.EnumClipboardFormats(fmt):
+                if fmt in self.SKIP:
+                    continue
+                h = self.u32.GetClipboardData(fmt)
+                size = self.k32.GlobalSize(h) if h else 0
+                if not size or total + size > self.MAX_BYTES:
+                    continue
+                p = self.k32.GlobalLock(h)
+                if p:
+                    items.append((fmt, ctypes.string_at(p, size)))
+                    total += size
+                    self.k32.GlobalUnlock(h)
+            return items
+        finally:
+            self.u32.CloseClipboard()
+
+    def get_text(self) -> str | None:
+        if not self._open():
+            return None
+        try:
+            h = self.u32.GetClipboardData(self.CF_UNICODETEXT)
+            p = self.k32.GlobalLock(h) if h else None
+            if not p:
+                return None
+            try:
+                return ctypes.wstring_at(p)
+            finally:
+                self.k32.GlobalUnlock(h)
+        finally:
+            self.u32.CloseClipboard()
+
+    def set_text(self, text: str) -> bool:
+        """Put `text` on the clipboard, kept out of clipboard history and cloud sync."""
+        if not self._open():
+            return False
+        try:
+            self.u32.EmptyClipboard()
+            self._put(self.CF_UNICODETEXT, (text + "\0").encode("utf-16-le"))
+            for fmt in (self.no_monitor, self.no_history, self.no_cloud):
+                self._put(fmt, b"\0\0\0\0")
+            return True
+        finally:
+            self.u32.CloseClipboard()
+
+    def restore(self, items: list[tuple[int, bytes]]) -> None:
+        if not self._open():
+            return
+        try:
+            self.u32.EmptyClipboard()
+            for fmt, data in items:
+                self._put(fmt, data)
+            if items:
+                self._put(self.no_monitor, b"\0\0\0\0")  # it's already in history from when you copied it
+        finally:
+            self.u32.CloseClipboard()
+
+
 def work_area() -> tuple[int, int, int, int]:
     rect = wintypes.RECT()
     if user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
@@ -1271,6 +1486,15 @@ MODIFIER_GROUPS = {
     "shift": {"shift", "left shift", "right shift"},
     "windows": {"windows", "left windows", "right windows"},
 }
+
+
+def key_vk(name: str) -> int | None:
+    """The Windows virtual-key code of a key name like "right ctrl", or None."""
+    try:
+        from keyboard._winkeyboard import official_virtual_keys
+    except Exception:
+        return None
+    return next((vk for vk, (n, _) in official_virtual_keys.items() if n == name.lower()), None)
 
 
 def key_aliases(keys: list[str]) -> dict[str, str]:
@@ -1449,6 +1673,7 @@ class App:
         self.ui_q: queue.Queue = queue.Queue()
         self.jobs: queue.Queue = queue.Queue()
         self.recorder = Recorder(cfg.get("mic_device"))
+        self.clipboard = Clipboard()
         self.cleaner = Cleaner(cfg)
         # Speech recognizers by model name, loaded on first use of a language (Hindi and Gujarati share one).
         self.stt: dict[str, Transcriber] = {}
@@ -1464,10 +1689,10 @@ class App:
         self.busy = False
         self.rec_raw = False
         self.rec_lang = cfg["language"]
-        self.last_auto_model: str | None = None  # the speech model auto-detect picked last time
         self.last_auto_lang: str | None = None
         self.rec_t0 = 0.0
-        self.held: set[str] = set()
+        self.held: dict[str, float] = {}  # hotkey -> when its last key-down event came
+        self.rec_id = 0
         self.hotkeys = {cfg["hotkey"]: False}
         if cfg["raw_hotkey"] and cfg["raw_hotkey"] != cfg["hotkey"]:
             self.hotkeys[cfg["raw_hotkey"]] = True
@@ -1546,27 +1771,22 @@ class App:
     def speech_model(self, lang: str) -> str:
         return self.cfg["speech_models"].get(lang) or LANGUAGES[lang].speech_model
 
-    def auto_groups(self) -> dict[str, list[str]]:
-        """For auto-detect: each speech model to run, and the languages it covers. The German model
-        (Parakeet v3) also understands English, so with both languages it covers both."""
-        langs = self.cfg["cycle_languages"]
-        groups: dict[str, list[str]] = {}
-        for code in langs:
-            model = self.speech_model("de") if code == "en" and "de" in langs else self.speech_model(code)
-            groups.setdefault(model, []).append(code)
-        return groups
-
     def models_for(self, lang: str) -> dict[str, str]:
-        """The speech models `lang` needs, each with the name to show while it loads."""
-        if lang == AUTO:
-            return {m: "/".join(self.lang_name(c) for c in codes) for m, codes in self.auto_groups().items()}
-        return {self.speech_model(lang): self.lang_name(lang)}
+        """The speech models `lang` needs (one per language for auto-detect), each with the name to show
+        while it loads."""
+        langs = self.cfg["cycle_languages"] if lang == AUTO else [lang]
+        return {self.speech_model(code): self.lang_name(code) for code in langs}
 
     def speech_ready(self, lang: str | None = None) -> bool:
         return all(m in self.stt for m in self.models_for(lang or self.lang))
 
     def roman(self, lang: str) -> bool:
         return bool(LANGUAGES[lang].roman) and bool(self.cfg["roman_script"].get(lang))
+
+    def fixes(self) -> dict[str, str]:
+        """Your taught words: fixes, plus names/terms whose capitalization is always fixed."""
+        names = {str(w): str(w) for w in self.cfg.get("custom_words") or [] if str(w).strip()}
+        return {**names, **self.cfg["replacements"]}
 
     def multilingual(self) -> bool:
         return len(self.cfg["cycle_languages"]) > 1 or self.lang != "en"
@@ -1598,6 +1818,20 @@ class App:
                 log.info("Speech model %s ready in %.1fs", name, time.monotonic() - t0)
         return self.stt[name]
 
+    def release_unused(self) -> None:
+        """Free the speech models the current language doesn't use, so only what's needed stays in
+        memory. A dictation still being processed keeps its own reference until it's done."""
+        keep = set(self.models_for(self.lang))
+        with self.stt_guard:
+            unused = [m for m in self.stt if m not in keep]
+            for m in unused:
+                del self.stt[m]
+        if unused:
+            import gc
+
+            gc.collect()
+            log.info("Freed %d speech model(s) no longer needed", len(unused))
+
     def preload(self, lang: str, startup: bool = False) -> None:
         """Load the speech model(s) for `lang` in the background, then say it's ready."""
         with self.stt_guard:
@@ -1619,6 +1853,7 @@ class App:
                 self.stt_loading.difference_update(todo)
             if lang != self.lang or not self.speech_ready(lang):
                 return
+            self.release_unused()
             if not self.busy:
                 self.set_state("idle")
             if startup:
@@ -1640,6 +1875,7 @@ class App:
             self.tray.update_menu()
         if self.speech_ready(lang):
             self.flash("Auto-detect: just speak" if lang == AUTO else f"Speaking {self.lang_name(lang)}", "info", 1.5)
+            self.release_unused()
             return
         if any(m in self.stt_loading for m in self.models_for(lang)):
             self.flash(f"{self.lang_name(lang)} · speech model still loading…", "loading", 3)
@@ -1652,36 +1888,32 @@ class App:
         self.set_language(order[(i + 1) % len(order)])
 
     def detect(self, audio: np.ndarray) -> tuple[str, str]:
-        """Auto-detect: every candidate recognizer transcribes the audio at once; the surest one wins.
-        Returns (language, transcript)."""
-        groups = self.auto_groups()
+        """Auto-detect. Models run one at a time (each already uses every CPU core), starting with the
+        language you used last, and stop as soon as one is sure: usually only one runs. Returns
+        (language, transcript)."""
+        order = detection_order(self.last_auto_lang, self.cfg["cycle_languages"])
         results: dict[str, tuple[str, float]] = {}
-
-        def run(name: str) -> None:
+        choice = None
+        for lang in order:
             try:
-                results[name] = self.load_model(name, "/".join(groups[name])).scored(audio)
+                results[lang] = self.load_speech(lang).scored(audio, lang)
             except Exception:
-                log.exception("Speech model %s failed", name)
-                results[name] = ("", -99.0)
-
-        # English/German first: when that model is sure, the Indian-language models needn't run at all.
-        # One model at a time: each already uses every CPU core, so running them side by side is slower.
-        european = european_model(groups)
-        if european:
-            run(european)
-        if european is None or results[european][1] < EUROPEAN_SURE:
-            for m in groups:
-                if m not in results:
-                    run(m)
-        if not any(text for text, _ in results.values()):
-            return next(iter(groups.values()))[0], ""
-        lang, text = pick_language(results, groups, self.last_auto_model, self.last_auto_lang)
-        self.last_auto_model = next(m for m, codes in groups.items() if lang in codes)
-        self.last_auto_lang = lang
-        log.info(
-            "auto-detect: %s (%s)", lang, ", ".join(f"{'/'.join(groups[m])} {s:.2f}" for m, (_, s) in results.items())
-        )
-        return lang, text
+                log.exception("Speech model for %s failed", lang)
+                results[lang] = ("", -99.0)
+            if not results[lang][0] and len(results) == 1 and results[lang][1] <= -99:
+                return lang, ""  # silence: no model will hear anything
+            if auto_accept(lang, results):
+                choice = lang
+                break
+            choice = indian_decision(results)
+            if choice:
+                break
+        if choice is None:
+            choice = auto_choose(results)
+        self.last_auto_lang = choice
+        log.info("auto-detect: %s after %d model(s) (%s)", choice, len(results),
+                 ", ".join(f"{lang} {score:.2f}" for lang, (_, score) in results.items()))
+        return choice, results[choice][0]
 
     # ---- startup
     def start(self) -> None:
@@ -1817,6 +2049,7 @@ class App:
             pystray.MenuItem("AI model", pystray.Menu(model_items)),
             pystray.MenuItem("Sounds", toggle("sounds"), checked=lambda i: cfg["sounds"]),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Teach a word…", lambda icon, item: self.ui(self.teach_dialog)),
             pystray.MenuItem("Start with Windows", toggle_startup, checked=lambda i: startup_shortcut().exists()),
             pystray.MenuItem("Open settings (config.json)", lambda: os.startfile(CONFIG_PATH)),
             pystray.MenuItem("Open log", lambda: os.startfile(LOG_PATH)),
@@ -1834,6 +2067,66 @@ class App:
                 log.exception("Could not pin the tray icon")
 
         threading.Thread(target=keep_visible, daemon=True).start()
+
+    def teach_dialog(self) -> None:
+        """Tray > Teach a word: "when VoiceType types X, write Y", or a name/term to spell right."""
+        if getattr(self, "_teach", None) is not None and self._teach.winfo_exists():
+            self._teach.lift()
+            self._teach.focus_force()
+            return
+        win = self._teach = tk.Toplevel(self.root)
+        win.title("VoiceType · Teach a word")
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        try:
+            win.iconbitmap(str(ensure_icon_file()))
+        except Exception:
+            pass
+        frame = tk.Frame(win, padx=18, pady=14)
+        frame.pack()
+        font = ("Segoe UI", 10)
+        tk.Label(frame, text="When VoiceType types:", font=font).grid(row=0, column=0, sticky="w")
+        wrong = tk.Entry(frame, width=34, font=font)
+        wrong.grid(row=1, column=0, sticky="w", pady=(2, 10))
+        tk.Label(frame, text="it should type:", font=font).grid(row=2, column=0, sticky="w")
+        right = tk.Entry(frame, width=34, font=font)
+        right.grid(row=3, column=0, sticky="w", pady=(2, 8))
+        tk.Label(
+            frame, font=("Segoe UI", 9), fg="#666", justify="left", wraplength=290,
+            text="Works in every language, e.g. phast → first. Leave the first box empty to teach "
+            "the spelling of a name or term (e.g. Talaviya).",
+        ).grid(row=4, column=0, sticky="w")
+        status = tk.Label(frame, text="", font=("Segoe UI", 9), fg="#0a7a4a")
+        status.grid(row=5, column=0, sticky="w", pady=(6, 0))
+
+        def save(_event=None):
+            w, r = wrong.get().strip(), right.get().strip()
+            if not r:
+                status.config(text="Type what it should be in the second box.", fg="#b00")
+                return
+            if w:
+                self.cfg["replacements"][w] = r
+            elif r not in self.cfg["custom_words"]:
+                self.cfg["custom_words"] = [*self.cfg["custom_words"], r]
+            save_config(self.cfg)
+            log.info("Taught a word (%d fixes, %d names/terms)", len(self.cfg["replacements"]), len(self.cfg["custom_words"]))
+            status.config(text=f"Saved: {w + ' → ' if w else ''}{r}", fg="#0a7a4a")
+            wrong.delete(0, "end")
+            right.delete(0, "end")
+            wrong.focus_set()
+
+        buttons = tk.Frame(frame)
+        buttons.grid(row=6, column=0, sticky="e", pady=(10, 0))
+        tk.Button(buttons, text="Save", width=9, command=save).pack(side="left", padx=(0, 6))
+        tk.Button(buttons, text="Close", width=9, command=win.destroy).pack(side="left")
+        win.bind("<Return>", save)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.update_idletasks()
+        left, top, r_edge, bottom = work_area()
+        win.geometry(f"+{left + (r_edge - left - win.winfo_width()) // 2}+{top + (bottom - top - win.winfo_height()) // 3}")
+        win.lift()
+        win.focus_force()
+        wrong.focus_set()
 
     def _setup_cleaner(self) -> None:
         err = self.cleaner.setup()
@@ -1860,9 +2153,12 @@ class App:
             if not repeat and self.is_language_hotkey(name):
                 threading.Thread(target=self.cycle_language, daemon=True).start()
             if name in self.hotkeys:
-                if name in self.held:
-                    return  # key auto-repeat
-                self.held.add(name)
+                now, last = time.monotonic(), self.held.get(name)
+                self.held[name] = now
+                # Auto-repeat sends key-downs at least every 1 s while the key is held. An older one means
+                # its key-up got lost (e.g. it was released over an admin window), so this is a new press.
+                if last is not None and now - last < 1.2:
+                    return
                 if self.cfg["mode"] == "toggle" and self.recording:
                     self.stop_recording()
                 elif not self.recording:
@@ -1876,7 +2172,7 @@ class App:
         elif e.event_type == keyboard.KEY_UP:
             self.down.discard(name)
             if name in self.hotkeys:
-                self.held.discard(name)
+                self.held.pop(name, None)
                 if self.cfg["mode"] == "hold" and self.recording:
                     self.stop_recording()
 
@@ -1897,11 +2193,34 @@ class App:
                 self.flash("Can't open the microphone (see log)", "error", 4)
                 return
             self.recording, self.rec_raw, self.rec_lang, self.rec_t0 = True, raw, lang, time.monotonic()
+            self.rec_id += 1
+            threading.Thread(target=self._watch_recording, args=(self.rec_id, raw), daemon=True).start()
         self.play(SOUND_START)
         label = f"Listening · {self.lang_name(lang)}" if self.multilingual() else "Listening"
         self.set_state("listening", label + (" (raw)" if raw else ""))
         if not raw and self.cfg["ai_cleanup"]:
             self.cleaner.warm_async()  # load the AI model while you talk
+
+    def _watch_recording(self, rec_id: int, raw: bool) -> None:
+        """Stop a recording whose key-up never arrived (in hold mode the key is checked directly),
+        and any recording longer than max_recording_seconds."""
+        key = next((k for k, is_raw in self.hotkeys.items() if is_raw == raw), None)
+        vk = key_vk(key) if key and self.cfg["mode"] == "hold" else None
+        limit = float(self.cfg.get("max_recording_seconds") or 300)
+        released = 0
+        while self.recording and self.rec_id == rec_id:
+            time.sleep(0.1)
+            if vk is not None:
+                released = released + 1 if not user32.GetAsyncKeyState(vk) & 0x8000 else 0
+                if released >= 3:  # up for 0.3 s and no key-up event: it was lost
+                    log.info("Hotkey key-up was missed; stopping the recording")
+                    self.held.pop(key, None)
+                    self.stop_recording()
+                    return
+            if time.monotonic() - self.rec_t0 > limit:
+                log.info("Recording reached %.0f s; stopping", limit)
+                self.stop_recording()
+                return
 
     def stop_recording(self, cancel: bool = False) -> None:
         with self.lock:
@@ -1961,6 +2280,8 @@ class App:
         if not text:
             self.flash("Didn't catch that, try again", "info", 2)
             return
+        fixes = self.fixes()
+        text = apply_replacements(text, fixes)
         self.note = None
         if not raw:
             cmd = parse_command(text, undo_only=lang != "en")
@@ -1985,6 +2306,7 @@ class App:
                 note = "AI not available, typed raw text"
         if self.roman(lang):
             final = romanize(final, lang)
+        final = apply_replacements(final, fixes)
         t2 = time.perf_counter()
         if self.cfg["add_trailing_space"]:
             final = final.rstrip() + " "
@@ -2002,7 +2324,7 @@ class App:
             self.flash(note, "error" if note.startswith("AI") else "info", 3 if note.startswith("AI") else 4.5)
 
     def paste(self, text: str) -> None:
-        """Paste via the clipboard (works in every app), then put the old clipboard text back."""
+        """Paste via the clipboard (works in every app), then put back whatever was on it."""
         self.pasting = True
         try:
             self._paste(text)
@@ -2010,19 +2332,16 @@ class App:
             self.pasting = False
 
     def _paste(self, text: str) -> None:
-        try:
-            old = pyperclip.paste()
-        except Exception:
-            old = None
-        pyperclip.copy(text)
+        saved = self.clipboard.save()
+        if not self.clipboard.set_text(text):
+            log.warning("Clipboard is busy; typing the text instead")
+            keyboard.write(text)
+            return
         time.sleep(0.05)
         keyboard.send("ctrl+v")
-        time.sleep(0.5)
-        if old:
-            try:
-                pyperclip.copy(old)
-            except Exception:
-                pass
+        time.sleep(0.5)  # let the app read it before the old contents go back
+        if saved is not None:
+            self.clipboard.restore(saved)
 
     # ---- voice corrections
     def remember(self, typed: str, hwnd) -> None:

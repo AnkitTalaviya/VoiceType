@@ -6,10 +6,10 @@ It lives in the system tray and runs entirely on your PC, free and offline:
 
 - **Speech recognition**, through Microsoft's `onnxruntime` via `onnx-asr`:
   - English: **NVIDIA Parakeet v2**
-  - German: **NVIDIA Parakeet v3** (multilingual)
+  - German: **NVIDIA FastConformer**, trained on German only
   - Hindi and Gujarati: **AI4Bharat IndicConformer** (one model per language, built for Indian languages)
 - **Ollama** with `gemma3:4b` fixes the grammar and removes "um", "äh", "मतलब" and self-corrections, in the language you spoke.
-- The result is **pasted** into the focused field, and your clipboard text is put back afterwards.
+- The result is **pasted** into the focused field. Whatever was on your clipboard (text, an image, copied files) is put back afterwards, and dictated text stays out of clipboard history (Win+V) and cloud sync.
 
 ## Use it
 
@@ -18,6 +18,7 @@ It lives in the system tray and runs entirely on your PC, free and offline:
 3. **Hold Right Ctrl**, speak, then **release**. A small pill at the bottom of the screen shows *Listening · English → Transcribing → Polishing*, then the text appears.
 
 - **Esc** while holding cancels the recording.
+- If the AI ever *answers* what you said instead of cleaning it up ("write a poem about…" while dictating into ChatGPT), VoiceType notices and types exactly what you said.
 - **"scratch that"** removes what it just typed (say it in English, in any language mode).
 - A very short tap is ignored, and Right Ctrl + another key (a normal shortcut) cancels the recording.
 - **Right-click the tray icon** to switch language, turn AI cleanup on or off, switch style or AI model, mute sounds, start with Windows, open the settings, or quit.
@@ -27,16 +28,15 @@ It lives in the system tray and runs entirely on your PC, free and offline:
 | Language | Speech model | Speed (CPU) |
 |---|---|---|
 | English | Parakeet v2 | about 0.2 s |
-| Deutsch (German) | Parakeet v3 | about 0.2 s |
+| Deutsch (German) | FastConformer (German) | about 0.15 s |
 | हिन्दी (Hindi) | IndicConformer (Hindi) | about 0.3 s |
 | ગુજરાતી (Gujarati) | IndicConformer (Gujarati) | about 0.3 s |
 
 - **Switch language**: tray → *Speaking language*, or press **Ctrl+Alt+L** to step to the next one (Auto-detect → English → German → Hindi → Gujarati). The pill shows the language while you talk.
-- **Auto-detect**: just speak any of the four languages. The English/German model listens first; if it isn't sure, the Hindi and Gujarati models try too, and the most confident one wins. The pill shows what it detected ("Gujarati · Polishing"). It costs nothing extra for English and German, and about 0.3–0.5 s extra for Hindi and Gujarati. Very short phrases that sound the same in several languages ("OK, thank you") can land on the wrong one; pick the language yourself if you need certainty. In this mode English uses Parakeet v3.
-- The first time you use a language, its speech model is downloaded (German about 0.65 GB, Hindi and Gujarati about 0.14 GB each) and loaded. Later switches take a few seconds at most.
+- **Auto-detect**: just speak any of the four languages. VoiceType first tries the language you used last, and stops as soon as that model is sure, so usually only one model runs. Only when it's unsure does it try the others. Hindi and Gujarati are told apart by their grammar words (है, मेरा vs છે, મારો). The pill shows what it detected ("Gujarati · Polishing"). In tests it was right 97.6% of the time, with 1.8 models run per dictation on average. Very short phrases that sound the same in several languages ("OK, thank you") can still land on the wrong one; pick the language yourself if you need certainty.
+- The first time you use a language, its speech model is downloaded (German, Hindi and Gujarati about 0.13 GB each, English about 0.63 GB) and loaded. Later switches take a few seconds at most.
 - **Hindi and Gujarati in Roman letters**: tray → *Speaking language* → *Type Hindi in Roman letters* (or Gujarati). You get chat-style text like "Main kal office aaunga." or "Hu kale office aavish." instead of Devanagari or Gujarati script. This works with or without AI cleanup.
 - **Mixing in English words** works best in Roman-letter mode. The speech model writes English words in Hindi/Gujarati script ("first" → "ફસ્ટ"), and the AI spells them back in English: "First to mare office ma meeting chhe." VoiceType checks that every English word sounds like something you said, so the AI can't sneak in translations (मंदिर stays "mandir", never "temple"). Without AI cleanup, about 100 common English words are still recognized.
-- Parakeet v3 recognizes German and English by itself, so English sentences still come out right in German mode.
 - Voice corrections ("not Tuesday but today") are English only.
 
 ## AI models (tray → AI model)
@@ -66,6 +66,19 @@ If it typed a wrong word, **hold Right Ctrl again right away** and say the corre
 - VoiceType can't read the text box, so it only remembers what *it* typed. After you click or type, it forgets, and you fix things by hand.
 - If it can't find the word, it types what you said exactly and tells you. Say "scratch that" to remove it.
 - Need to type a sentence like "Not today, but tomorrow." on purpose? Usually that works, because the AI can tell a sentence from a correction. If it doesn't, use the `raw_hotkey` (see settings).
+
+## Memory and CPU
+
+Only the speech models you need are loaded, and switching languages frees the ones no longer needed. Memory used: German, Hindi or Gujarati alone about 0.2–0.5 GB, English alone about 0.8 GB, Auto-detect (all four) about 1.3 GB. Models run one at a time, since each already uses every CPU core. The AI model stays loaded on the graphics card (`ollama_keep_alive: -1`) so it answers instantly; set it to e.g. `"15m"` to free that memory when idle.
+
+## Teach it your words
+
+Right-click the tray icon → **Teach a word…**
+
+- **When VoiceType types** `phast` **it should type** `first`: fixes a word it keeps getting wrong, in every language and every later dictation.
+- Leave the first box empty and enter a name or term (`Talaviya`, `Kubernetes`): the AI spells it that way, and its capitalization is always fixed.
+
+Everything you teach is saved in `config.json` (`replacements` and `custom_words`), on this PC only.
 
 ## Styles
 
@@ -99,13 +112,15 @@ Open it from the tray menu, then choose **Restart** in the tray to apply your ch
 | `ai_cleanup` | `true` | Turn grammar fixing on or off |
 | `style` | `"polish"` | `"polish"`, `"fix"`, or your own instruction |
 | `custom_words` | `[]` | Names or terms the AI should spell right: `["Ankit", "Kubernetes"]` |
-| `speech_models` | see Languages | Speech recognizer per language. Alternatives: `"onnx-community/whisper-large-v3-turbo"` (any language, but slow on a CPU and poor at Gujarati), `"nemo-canary-1b-v2"` (European languages) |
+| `speech_models` | see Languages | Speech recognizer per language. Alternatives: `"onnx-community/whisper-large-v3-turbo"` (any language, but slow on a CPU and poor at Gujarati), `"nemo-canary-1b-v2"` (25 European languages, 1 GB) |
 | `speech_quantization` | `"int8"` | `"int8"` is smaller and faster; `""` is full precision |
 | `ollama_model` | `"gemma3:4b"` | Any Ollama model (`ollama pull <name>` first), also selectable from the tray. Bigger is smarter but slower |
 | `ollama_keep_alive` | `-1` | How long the AI stays loaded in (GPU) memory after use. `-1` = always, so replies are instant. Set e.g. `"15m"` to free the memory when idle; the first dictation after that waits about 12–15 s while it reloads |
 | `mic_device` | `null` | `null` = Windows default mic, or part of the mic's name |
 | `sounds`, `show_overlay` | `true` | Start/stop beeps and the on-screen pill |
 | `log_text` | `false` | Also write what you said into `voicetype.log` |
+| `replacements` | `{}` | Your fixes from *Teach a word*: `{"phast": "first"}` |
+| `max_recording_seconds` | `300` | A recording stops by itself after this long. It also stops if Windows loses the key release (e.g. you let go over an admin window) |
 
 ## Troubleshooting
 
@@ -116,6 +131,12 @@ Open it from the tray menu, then choose **Restart** in the tray to apply your ch
 - **Wrong microphone**: set your default mic in Windows Sound settings, or set `mic_device`.
 - **Ctrl+Alt+L does something else in an app**: set `language_hotkey` to another combination, e.g. `"ctrl+alt+shift+l"`.
 - **"An Application Control policy has blocked this file"**: Windows Smart App Control blocks unsigned add-ons. VoiceType only uses libraries it allows (`onnxruntime` is signed by Microsoft). If you swap in other libraries, they may get blocked.
+
+## Tests
+
+`.venv\Scripts\python.exe -m unittest discover tests` checks the logic in a second: voice commands, Roman letters, mixed English words, the answer and translation guards, auto-detect decisions, keyboard names and settings. No microphone, models or Ollama needed.
+
+Speech robustness was measured on 29 clips in the four languages, each under 13 conditions: background noise, people or TV talking, chewing and cutlery, a full mouth, quiet or far away, an overdriven mic, room echo, fast and slow speech, mains hum, and all the eating effects at once. English stays near 0% word errors everywhere; Hindi and Gujarati stay under about 10% except with people talking in the background (about 30%).
 
 ## Reinstall on another PC
 
